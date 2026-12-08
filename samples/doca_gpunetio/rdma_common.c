@@ -617,10 +617,6 @@ doca_error_t create_mmap(struct doca_gpu *gpu_dev, struct rdma_mmap_obj *mmap_ob
 		}
 	}
 
-	result = doca_mmap_set_memrange(mmap_obj->mmap, mmap_obj->memrange_addr, mmap_obj->memrange_len);
-	if (result != DOCA_SUCCESS)
-		goto error;
-
 	result = doca_mmap_add_dev(mmap_obj->mmap, mmap_obj->doca_device);
 	if (result != DOCA_SUCCESS)
 		goto error;
@@ -643,6 +639,7 @@ error:
 	result2 = doca_mmap_destroy(mmap_obj->mmap);
 	if (result2 != DOCA_SUCCESS)
 		DOCA_LOG_ERR("Failed to call doca_mmap_destroy: %s", doca_error_get_descr(result2));
+	mmap_obj->mmap = NULL;
 
 	return result;
 }

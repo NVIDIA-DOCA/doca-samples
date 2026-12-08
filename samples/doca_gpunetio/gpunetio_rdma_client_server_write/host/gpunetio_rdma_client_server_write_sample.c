@@ -837,8 +837,9 @@ doca_error_t rdma_write_client(struct rdma_config *cfg)
 	size_t remote_conn_details_len = 0;
 	int ret = 0;
 	union doca_data connection_data;
-	uint32_t *cpu_exit_flag;
-	uint32_t *gpu_exit_flag;
+	uint32_t *cpu_exit_flag = NULL;
+	uint32_t *gpu_exit_flag = NULL;
+	bool kernel_launched = false;
 	struct timespec ts = {
 		.tv_sec = 0,
 		.tv_nsec = SLEEP_IN_NANOS,
@@ -1000,6 +1001,7 @@ doca_error_t rdma_write_client(struct rdma_config *cfg)
 		DOCA_LOG_ERR("Function kernel_write_client failed: %s", doca_error_get_descr(result));
 		goto close_connection;
 	}
+	kernel_launched = true;
 
 	if (cfg->use_rdma_cm) {
 		DOCA_LOG_INFO("Establishing connection 2..");
@@ -1059,6 +1061,13 @@ doca_error_t rdma_write_client(struct rdma_config *cfg)
 	cudaStreamDestroy(cstream);
 	cstream = NULL;
 
+	/* The kernels have exited, nothing reads the exit flag anymore */
+	result = doca_gpu_mem_free(resources.gpudev, gpu_exit_flag);
+	if (result != DOCA_SUCCESS) {
+		DOCA_LOG_ERR("Function doca_gpu_mem_free failed: %s", doca_error_get_descr(result));
+		goto close_connection;
+	}
+
 	oob_connection_client_close(oob_sock_fd);
 
 	destroy_memory_local_remote_client(&resources);
@@ -1077,6 +1086,13 @@ close_connection:
 	oob_connection_client_close(oob_sock_fd);
 
 destroy_resources:
+
+	/* A launched kernel may still read the exit flag: free it only if no kernel was launched */
+	if (gpu_exit_flag != NULL && !kernel_launched) {
+		temp_result = doca_gpu_mem_free(resources.gpudev, gpu_exit_flag);
+		if (temp_result != DOCA_SUCCESS)
+			DOCA_LOG_ERR("Function doca_gpu_mem_free failed: %s", doca_error_get_descr(temp_result));
+	}
 
 	destroy_memory_local_remote_client(&resources);
 

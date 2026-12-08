@@ -857,6 +857,7 @@ doca_error_t vnet_sriov_provision_vf_slot(struct tlp_context *tlp_ctx, struct vn
 
 doca_error_t vnet_sriov_provision_vf_slots(struct tlp_context *tlp_ctx, struct pci_device_config *pf_endpoint)
 {
+	struct vnet_vf_slot *vf_slots;
 	uint16_t provisioned = 0;
 	doca_error_t result;
 	uint16_t i;
@@ -867,8 +868,9 @@ doca_error_t vnet_sriov_provision_vf_slots(struct tlp_context *tlp_ctx, struct p
 	if (pf_endpoint->sriov == NULL || pf_endpoint->sriov->vf_slots == NULL)
 		return DOCA_SUCCESS;
 
+	vf_slots = pf_endpoint->sriov->vf_slots;
 	for (i = 0; i < pf_endpoint->sriov->total_vf; i++) {
-		struct vnet_vf_slot *slot = &pf_endpoint->sriov->vf_slots[i];
+		struct vnet_vf_slot *slot = &vf_slots[i];
 		uint16_t vf_qp = tlp_ctx->vf_qp_list_len != 0 ? vnet_sriov_vf_qp(tlp_ctx, i) : 0;
 
 		result = vnet_sriov_provision_vf_slot(tlp_ctx, slot, vf_qp);

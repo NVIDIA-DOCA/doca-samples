@@ -576,6 +576,8 @@ private:
 	std::vector<doca_comch_consumer_task_post_recv *> m_host_request_tasks = {};
 	std::vector<doca_comch_producer_task_send *> m_host_response_tasks = {};
 	std::thread m_thread = {};
+	/* Flag to block the worker thread from allocating any memory before the affinity mask has been set */
+	std::atomic_bool m_wait_for_affinity{true};
 
 	/*
 	 * Implementation of execute control command that runs within the worker thread proc
@@ -1736,6 +1738,8 @@ gga_offload_app_worker::~gga_offload_app_worker()
 void gga_offload_app_worker::create_thread_proc(uint16_t core_idx)
 {
 	m_thread = std::thread{thread_proc, this, core_idx};
+	storage::set_thread_affinity(m_thread, core_idx);
+	m_wait_for_affinity = false;
 }
 
 doca_error_t gga_offload_app_worker::execute_control_command(worker_control_command &cmd)
@@ -1749,8 +1753,10 @@ void gga_offload_app_worker::join_thread_proc(void)
 		return;
 
 	if (m_hot_data == nullptr || m_hot_data->run_flag == false) {
-		/* if the data path has not yet started it needs to receive a message to break out, so send an
-		 * abort control message */
+		/* if the data path has not yet started it needs the wait for affinity flag to be cleared then to
+		 * receive an abort message to exit the thread proc.
+		 */
+		m_wait_for_affinity = false;
 		worker_control_command cmd{worker_control_command::type::abort_thread};
 		static_cast<void>(execute_control_command(cmd));
 	} else {
@@ -2796,10 +2802,13 @@ void gga_offload_app_worker::doca_dma_task_memcpy_error_cb(doca_dma_task_memcpy 
 
 void gga_offload_app_worker::thread_proc(gga_offload_app_worker *self, uint16_t core_idx) noexcept
 {
+	DOCA_LOG_INFO("Worker: %p (core: %u) starting", self, core_idx);
+	while (self->m_wait_for_affinity == true) {
+		std::this_thread::yield();
+	}
+
 	try {
-		storage::set_thread_affinity(self->m_thread, core_idx);
 		self->m_hot_data = storage::make_aligned<gga_offload_app_worker::hot_data>{}.object();
-		DOCA_LOG_INFO("Worker: %p (core: %u) starting", self, core_idx);
 	} catch (std::exception const &ex) {
 		DOCA_LOG_ERR("Worker: %p (core: %u) Failed to initialise: %s", self, core_idx, ex.what());
 		std::exit(EXIT_FAILURE);

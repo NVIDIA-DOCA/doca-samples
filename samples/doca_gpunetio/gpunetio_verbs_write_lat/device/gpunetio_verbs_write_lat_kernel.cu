@@ -46,11 +46,18 @@ DOCA_LOG_REGISTER(GPU_VERBS_SAMPLE::CUDA_KERNEL);
  * Each message carries an 8-bit sequence number in its last byte. Sequence numbers continue from start_iters
  * across launches on the same buffers: restarting from 1 would match the last value of the previous launch
  * whenever num_iters % 256 == 1, letting a side run ahead of its peer.
+ *
+ * The QP object is copied to shared memory at the beginning of the kernel, so the data path reads and updates the
+ * QP fields in shared memory instead of GPU global memory. It is copied back to GPU global memory at the end: the
+ * next launch on the same QP resumes from the SQ producer index and the CQ consumer index left by this one.
+ * Every device function called on the shared memory copy must accept a QP in shared memory, which is why the CQ is
+ * polled in EXCLUSIVE mode: the default GPU mode updates the CQ consumer index with a .global reduction, which
+ * requires a global memory address.
  */
 template <bool is_client,
 	  enum doca_gpu_dev_verbs_nic_handler nic_handler,
 	  enum doca_gpu_dev_verbs_gpu_code_opt code_opt = DOCA_GPUNETIO_VERBS_GPU_CODE_OPT_BF_UNRELIABLE>
-__global__ void write_lat(struct doca_gpu_dev_verbs_qp *qp,
+__global__ void write_lat(struct doca_gpu_dev_verbs_qp *qp_gmem,
 			  uint32_t start_iters,
 			  uint32_t num_iters,
 			  uint32_t size,
@@ -61,10 +68,13 @@ __global__ void write_lat(struct doca_gpu_dev_verbs_qp *qp,
 			  uint8_t *dst_buf,
 			  uint32_t dst_buf_mkey)
 {
+	__shared__ struct doca_gpu_dev_verbs_qp qp_sh;
+	struct doca_gpu_dev_verbs_qp *qp = &qp_sh;
 	uint64_t wqe_idx = 0;
 	struct doca_gpu_dev_verbs_wqe *wqe_ptr;
 	uint64_t scnt = 0;
 	uint64_t rcnt = 0;
+	int status;
 	int idx = (size * threadIdx.x) + (size - 1);
 	uint64_t dst = (uint64_t)(dst_buf + (size * threadIdx.x));
 	uint64_t src = (uint64_t)(local_post_buf + (size * threadIdx.x));
@@ -73,6 +83,9 @@ __global__ void write_lat(struct doca_gpu_dev_verbs_qp *qp,
 	/* Source of the cp.async.bulk BlueFlame copy, which requires 16B alignment (the WQE type only has 8B) */
 	__shared__ __align__(16) struct doca_gpu_dev_verbs_wqe wqe_ptr_sh[CUDA_THREADS_LAT];
 #endif
+
+	/* The kernel runs a single CUDA thread: the copies in and out of shared memory need no synchronization */
+	qp_sh = *qp_gmem;
 
 	wqe_idx = doca_gpu_dev_verbs_atomic_read<uint64_t, DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE>(
 		&qp->sq_wqe_pi);
@@ -163,11 +176,16 @@ __global__ void write_lat(struct doca_gpu_dev_verbs_qp *qp,
 		}
 	}
 
-	if (doca_gpu_dev_verbs_poll_cq_collapsed_at(qp, wqe_idx - 1) != 0) {
+	status = doca_gpu_dev_verbs_poll_cq_collapsed_at<DOCA_GPUNETIO_VERBS_RESOURCE_SHARING_MODE_EXCLUSIVE>(
+		qp,
+		wqe_idx - 1);
+	if (status != 0) {
 #if ENABLE_DEBUG == 1
 		printf("Error CQE!\n");
 #endif
 	}
+
+	*qp_gmem = qp_sh;
 }
 
 extern "C" {

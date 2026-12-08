@@ -105,7 +105,8 @@ __global__ void cuda_kernel_receive_icmp(uint32_t *exit_cond,
 	if (warp_id > 0)
 		return;
 
-	while (DOCA_GPUNETIO_VOLATILE(*exit_cond) == 0) {
+	/* Only lane 0 reads the exit condition, so all the warp threads leave the loop at the same iteration */
+	while (__any_sync(WARP_FULL_MASK, lane_id == 0 && DOCA_GPUNETIO_VOLATILE(*exit_cond) != 0) == 0) {
 		ret = doca_gpu_dev_eth_rxq_recv<DOCA_GPUNETIO_ETH_EXEC_SCOPE_WARP,
 						DOCA_GPUNETIO_ETH_MCST_AUTO,
 						DOCA_GPUNETIO_ETH_NIC_HANDLER_AUTO>(rxq,
@@ -114,18 +115,18 @@ __global__ void cuda_kernel_receive_icmp(uint32_t *exit_cond,
 										    &out_first_pkt_idx,
 										    &out_pkt_num,
 										    NULL);
-		/* If any thread returns receive error, the whole execution stops */
-		if (ret != DOCA_SUCCESS) {
-			if (lane_id == 0) {
+		/* An error is returned only to the threads that read an error CQE: stop if any thread got one */
+		if (__any_sync(WARP_FULL_MASK, ret != DOCA_SUCCESS)) {
 #if ENABLE_KERNEL_DEBUG_PRINTS == 1
-				printf("Receive ICMP kernel error %d warp %d lane %d error %d\n",
+			if (ret != DOCA_SUCCESS)
+				printf("Receive ICMP kernel error %d warp %d lane %d rxpkts %d\n",
 				       ret,
 				       warp_id,
-				       out_pkt_num,
-				       ret);
+				       lane_id,
+				       out_pkt_num);
 #endif
+			if (lane_id == 0)
 				DOCA_GPUNETIO_VOLATILE(*exit_cond) = 1;
-			}
 			break;
 		}
 

@@ -141,7 +141,8 @@ __global__ void cuda_kernel_receive_tcp(uint32_t *exit_cond,
 	}
 	__syncthreads();
 
-	while (DOCA_GPUNETIO_VOLATILE(*exit_cond) == 0) {
+	/* Only thread 0 reads the exit condition, so all the block threads leave the loop at the same iteration */
+	while (__syncthreads_or(threadIdx.x == 0 && DOCA_GPUNETIO_VOLATILE(*exit_cond) != 0) == 0) {
 		stats_thread.http = 0;
 		stats_thread.http_head = 0;
 		stats_thread.http_get = 0;
@@ -159,18 +160,18 @@ __global__ void cuda_kernel_receive_tcp(uint32_t *exit_cond,
 										    &out_first_pkt_idx,
 										    &out_pkt_num,
 										    NULL);
-		/* If any thread returns receive error, the whole execution stops */
-		if (ret != DOCA_SUCCESS) {
-			if (threadIdx.x == 0) {
+		/* An error is returned only to the threads that read an error CQE: stop if any thread got one */
+		if (__syncthreads_or(ret != DOCA_SUCCESS)) {
 #if ENABLE_KERNEL_DEBUG_PRINTS == 1
-				printf("Receive TCP kernel error %d Block %d rxpkts %d error %d\n",
+			if (ret != DOCA_SUCCESS)
+				printf("Receive TCP kernel error %d Block %d thread %d rxpkts %d\n",
 				       ret,
 				       blockIdx.x,
-				       out_pkt_num,
-				       ret);
+				       threadIdx.x,
+				       out_pkt_num);
 #endif
+			if (threadIdx.x == 0)
 				DOCA_GPUNETIO_VOLATILE(*exit_cond) = 1;
-			}
 			break;
 		}
 
@@ -268,33 +269,41 @@ __global__ void cuda_kernel_receive_tcp(uint32_t *exit_cond,
 				       blockIdx.x,
 				       threadIdx.x);
 #endif
+				/* The whole block leaves the loop at the next exit condition check */
 				DOCA_GPUNETIO_VOLATILE(*exit_cond) = 1;
-				break;
+			} else {
+				DOCA_GPUNETIO_VOLATILE(stats_global->http) = DOCA_GPUNETIO_VOLATILE(stats_sh.http);
+				DOCA_GPUNETIO_VOLATILE(stats_global->http_head) =
+					DOCA_GPUNETIO_VOLATILE(stats_sh.http_head);
+				DOCA_GPUNETIO_VOLATILE(stats_global->http_get) =
+					DOCA_GPUNETIO_VOLATILE(stats_sh.http_get);
+				DOCA_GPUNETIO_VOLATILE(stats_global->http_post) =
+					DOCA_GPUNETIO_VOLATILE(stats_sh.http_post);
+				DOCA_GPUNETIO_VOLATILE(stats_global->tcp_syn) =
+					DOCA_GPUNETIO_VOLATILE(stats_sh.tcp_syn);
+				DOCA_GPUNETIO_VOLATILE(stats_global->tcp_fin) =
+					DOCA_GPUNETIO_VOLATILE(stats_sh.tcp_fin);
+				DOCA_GPUNETIO_VOLATILE(stats_global->tcp_ack) =
+					DOCA_GPUNETIO_VOLATILE(stats_sh.tcp_ack);
+				DOCA_GPUNETIO_VOLATILE(stats_global->others) = DOCA_GPUNETIO_VOLATILE(stats_sh.others);
+				DOCA_GPUNETIO_VOLATILE(stats_global->total) = out_pkt_num;
+
+				doca_gpu_dev_semaphore_set_status(sem_stats,
+								  sem_stats_idx,
+								  DOCA_GPU_SEMAPHORE_STATUS_READY);
+				__threadfence_system();
+
+				sem_stats_idx = (sem_stats_idx + 1) % sem_num;
+
+				DOCA_GPUNETIO_VOLATILE(stats_sh.http) = 0;
+				DOCA_GPUNETIO_VOLATILE(stats_sh.http_head) = 0;
+				DOCA_GPUNETIO_VOLATILE(stats_sh.http_get) = 0;
+				DOCA_GPUNETIO_VOLATILE(stats_sh.http_post) = 0;
+				DOCA_GPUNETIO_VOLATILE(stats_sh.tcp_syn) = 0;
+				DOCA_GPUNETIO_VOLATILE(stats_sh.tcp_fin) = 0;
+				DOCA_GPUNETIO_VOLATILE(stats_sh.tcp_ack) = 0;
+				DOCA_GPUNETIO_VOLATILE(stats_sh.others) = 0;
 			}
-
-			DOCA_GPUNETIO_VOLATILE(stats_global->http) = DOCA_GPUNETIO_VOLATILE(stats_sh.http);
-			DOCA_GPUNETIO_VOLATILE(stats_global->http_head) = DOCA_GPUNETIO_VOLATILE(stats_sh.http_head);
-			DOCA_GPUNETIO_VOLATILE(stats_global->http_get) = DOCA_GPUNETIO_VOLATILE(stats_sh.http_get);
-			DOCA_GPUNETIO_VOLATILE(stats_global->http_post) = DOCA_GPUNETIO_VOLATILE(stats_sh.http_post);
-			DOCA_GPUNETIO_VOLATILE(stats_global->tcp_syn) = DOCA_GPUNETIO_VOLATILE(stats_sh.tcp_syn);
-			DOCA_GPUNETIO_VOLATILE(stats_global->tcp_fin) = DOCA_GPUNETIO_VOLATILE(stats_sh.tcp_fin);
-			DOCA_GPUNETIO_VOLATILE(stats_global->tcp_ack) = DOCA_GPUNETIO_VOLATILE(stats_sh.tcp_ack);
-			DOCA_GPUNETIO_VOLATILE(stats_global->others) = DOCA_GPUNETIO_VOLATILE(stats_sh.others);
-			DOCA_GPUNETIO_VOLATILE(stats_global->total) = out_pkt_num;
-
-			doca_gpu_dev_semaphore_set_status(sem_stats, sem_stats_idx, DOCA_GPU_SEMAPHORE_STATUS_READY);
-			__threadfence_system();
-
-			sem_stats_idx = (sem_stats_idx + 1) % sem_num;
-
-			DOCA_GPUNETIO_VOLATILE(stats_sh.http) = 0;
-			DOCA_GPUNETIO_VOLATILE(stats_sh.http_head) = 0;
-			DOCA_GPUNETIO_VOLATILE(stats_sh.http_get) = 0;
-			DOCA_GPUNETIO_VOLATILE(stats_sh.http_post) = 0;
-			DOCA_GPUNETIO_VOLATILE(stats_sh.tcp_syn) = 0;
-			DOCA_GPUNETIO_VOLATILE(stats_sh.tcp_fin) = 0;
-			DOCA_GPUNETIO_VOLATILE(stats_sh.tcp_ack) = 0;
-			DOCA_GPUNETIO_VOLATILE(stats_sh.others) = 0;
 		}
 
 		__syncthreads();

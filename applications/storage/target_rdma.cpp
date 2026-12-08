@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025 NVIDIA CORPORATION AND AFFILIATES.  All rights reserved.
+ * Copyright (c) 2025-2026 NVIDIA CORPORATION AND AFFILIATES.  All rights reserved.
  *
  * Redistribution and use in source and binary forms, with or without modification, are permitted
  * provided that the following conditions are met:
@@ -304,6 +304,8 @@ private:
 	std::vector<doca_task *> m_response_tasks = {};
 	std::vector<doca_task *> m_data_tasks = {};
 	std::thread m_thread = {};
+	/* Flag to block the worker thread from allocating any memory before the affinity mask has been set */
+	std::atomic_bool m_wait_for_affinity{true};
 
 	/*
 	 * Implementation of execute control command that runs within the worker thread proc
@@ -878,6 +880,8 @@ target_rdma_worker::~target_rdma_worker()
 void target_rdma_worker::create_thread_proc(uint16_t core_idx)
 {
 	m_thread = std::thread{thread_proc, this, core_idx};
+	storage::set_thread_affinity(m_thread, core_idx);
+	m_wait_for_affinity = false;
 }
 
 doca_error_t target_rdma_worker::execute_control_command(worker_control_command &cmd)
@@ -891,8 +895,10 @@ void target_rdma_worker::join_thread_proc(void) noexcept
 		return;
 
 	if (m_hot_data == nullptr || m_hot_data->run_flag == false) {
-		/* if the data path has not yet started it needs to receive a message to break out, so send an
-		 * abort control message */
+		/* if the data path has not yet started it needs the wait for affinity flag to be cleared then to
+		 * receive an abort message to exit the thread proc.
+		 */
+		m_wait_for_affinity = false;
 		worker_control_command cmd{worker_control_command::type::abort_thread};
 		static_cast<void>(execute_control_command(cmd));
 	} else {
@@ -1396,10 +1402,13 @@ void target_rdma_worker::on_transfer_error(doca_task *task, doca_data task_user_
 
 void target_rdma_worker::thread_proc(target_rdma_worker *self, uint16_t core_idx) noexcept
 {
+	DOCA_LOG_INFO("Worker: %p (core: %u) starting", self, core_idx);
+	while (self->m_wait_for_affinity == true) {
+		std::this_thread::yield();
+	}
+
 	try {
-		storage::set_thread_affinity(self->m_thread, core_idx);
 		self->m_hot_data = storage::make_aligned<target_rdma_worker::hot_data>{}.object();
-		DOCA_LOG_INFO("Worker: %p (core: %u) starting", self, core_idx);
 	} catch (std::exception const &ex) {
 		DOCA_LOG_ERR("Worker: %p (core: %u) Failed to initialise: %s", self, core_idx, ex.what());
 		std::exit(EXIT_FAILURE);

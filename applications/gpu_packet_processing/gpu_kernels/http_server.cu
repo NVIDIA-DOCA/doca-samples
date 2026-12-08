@@ -102,15 +102,14 @@ __global__ void cuda_kernel_http_server(uint32_t *exit_cond,
 		if (txq && sem_http) {
 			ret = doca_gpu_dev_semaphore_get_status(sem_http, sem_http_idx, &status);
 			if (ret != DOCA_SUCCESS) {
-				if (lane_id == 0) {
 #if ENABLE_KERNEL_DEBUG_PRINTS == 1
-					printf("HTTP server semaphore wait error %d Block %d error %d\n",
-					       ret,
-					       warp_id,
-					       ret);
+				printf("HTTP server semaphore wait error %d Block %d thread %d\n",
+				       ret,
+				       warp_id,
+				       lane_id);
 #endif
-					DOCA_GPUNETIO_VOLATILE(*exit_cond) = 1;
-				}
+				/* Each lane polls its own semaphore entries, so any lane must stop the application */
+				DOCA_GPUNETIO_VOLATILE(*exit_cond) = 1;
 				break;
 			}
 
